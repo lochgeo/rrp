@@ -118,6 +118,8 @@ rrp aims for behavioural parity, with these documented exceptions:
 - **Pool limits:** `max_idle_conns_per_host` and a 90s idle timeout are applied to the hyper connection pool; the total `max_idle_conns` and `max_conns_per_host` fields are parsed, validated, and part of the transport-cache key, but hyper's pool has no direct knob for them.
 - **Idle timeout:** `server.idle_timeout` is validated but hyper's auto connection builder exposes no idle-timeout knob, so it is not enforced on ingress connections. Header-read, read (as a body deadline), and write (as a body deadline) timeouts are enforced.
 
+See [`docs/differences-from-gorp.md`](docs/differences-from-gorp.md) for the fuller comparison, including TLS-root, proxy-environment, protocol-edge, and JWK-handling differences.
+
 ## License
 
 This project is licensed under the [MIT License](LICENSE).

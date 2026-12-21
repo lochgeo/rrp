@@ -55,6 +55,7 @@ nav:
       - Authentication: authentication.md
       - Headers: headers.md
       - Routing and resilience: routing-and-resilience.md
+      - Differences from gorp: differences-from-gorp.md
   - Operations:
       - Overview: operations.md
       - Kubernetes: kubernetes.md

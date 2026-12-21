@@ -1,0 +1,40 @@
+[package]
+name = "rrp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Rust reverse proxy that verifies compact JWS access tokens locally against cached JWKS keys (Rust port of gorp)"
+license = "MIT"
+
+[[bin]]
+name = "rrp"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "server", "server-auto", "tokio"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "webpki-roots", "ring", "tls12", "logging"] }
+http = "1"
+http-body = "1"
+bytes = "1"
+futures-util = "0.3"
+url = "2"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+serde_yaml = "0.9"
+
+base64 = "0.22"
+sha2 = { version = "0.10", features = ["oid"] }
+rsa = "0.9"
+p256 = { version = "0.13", features = ["ecdsa"] }
+p384 = { version = "0.13", features = ["ecdsa"] }
+ed25519-dalek = "2"
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc"] }
+http-body-util = "0.1.5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

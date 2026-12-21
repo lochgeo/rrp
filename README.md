@@ -4,6 +4,8 @@
 
 Like gorp, rrp deliberately does one job with a tiny surface: one static-ish binary, one YAML config, no database, no control plane, no clustering, no plugins, and no per-request introspection call to an identity provider. Listeners are plain HTTP/1.1 (cleartext); terminate TLS at an ingress, load balancer, or service mesh. Optional HTTP/2 prior knowledge (h2c) ingress is available via `server.http2_enabled`.
 
+**Documentation:** <https://lochgeo.github.io/rrp/> ([source](docs/README.md))
+
 ## Features
 
 - HTTP reverse proxy with longest-prefix routing

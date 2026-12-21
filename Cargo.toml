@@ -2,7 +2,7 @@
 name = "rrp"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "Rust reverse proxy that verifies compact JWS access tokens locally against cached JWKS keys (Rust port of gorp)"
 license = "MIT"
 

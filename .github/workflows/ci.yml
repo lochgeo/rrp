@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  # Push to main only: an unrestricted push trigger also fires for PR
+  # branches, doubling every PR run alongside the pull_request event.
+  push:
+    branches: [main]
+  # Docs-only PRs skip CI entirely (all changed files must match).
+  pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+
+permissions:
+  contents: read
+
+# Cancel superseded runs for the same ref (e.g. rapid PR pushes).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Clippy (warnings denied)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Smoke check example config
+        run: |
+          ./target/release/rrp --version
+          ./target/release/rrp --config configs/rrp.example.yaml --check-config

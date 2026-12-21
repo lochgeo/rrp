@@ -1300,7 +1300,10 @@ mod tests {
             assert_eq!(id.subject, expected["subject"].as_str().unwrap());
             assert_eq!(id.issuer, expected["issuer"].as_str().unwrap());
             assert_eq!(id.client_id, expected["client_id"].as_str().unwrap());
-            assert_eq!(id.audiences, vec![expected["audience"].as_str().unwrap().to_string()]);
+            assert_eq!(
+                id.audiences,
+                vec![expected["audience"].as_str().unwrap().to_string()]
+            );
             let want_scopes: Vec<String> = expected["scopes"]
                 .as_array()
                 .unwrap()
@@ -1320,7 +1323,10 @@ mod tests {
         assert_eq!(negatives.len(), 8);
         for nv in negatives {
             let token = nv["token"].as_str().unwrap();
-            let err = verifier.verify(token).await.expect_err("negative vector must fail");
+            let err = verifier
+                .verify(token)
+                .await
+                .expect_err("negative vector must fail");
             assert_eq!(
                 err.reason,
                 nv["expected_reason"].as_str().unwrap(),

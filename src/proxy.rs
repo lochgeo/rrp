@@ -584,7 +584,7 @@ impl Finalizer {
         self.metrics.add_response_bytes(bytes);
         if self.sample_every > 0 {
             let n = self.sample_counter.fetch_add(1, Ordering::Relaxed) + 1;
-            if n % self.sample_every == 0 {
+            if n.is_multiple_of(self.sample_every) {
                 self.logger.info(
                     "access",
                     &[

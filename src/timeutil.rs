@@ -200,12 +200,15 @@ pub fn parse_go_duration_signed(orig: &str) -> Result<i128, String> {
                 .parse::<i128>()
                 .map_err(|_| format!("time: invalid duration {orig:?}"))?
         };
-        total += int_val * unit_ns;
+        let overflow = || format!("time: invalid duration {orig:?}");
+        let whole = int_val.checked_mul(unit_ns).ok_or_else(overflow)?;
+        total = total.checked_add(whole).ok_or_else(overflow)?;
         if !frac_part.is_empty() {
             let digits = frac_part.len().min(18);
             let frac_num: i128 = frac_part[..digits].parse().unwrap_or(0);
             let scale = 10i128.pow(digits as u32);
-            total += frac_num * unit_ns / scale;
+            let frac = frac_num.checked_mul(unit_ns).ok_or_else(overflow)? / scale;
+            total = total.checked_add(frac).ok_or_else(overflow)?;
         }
     }
     if total > i64::MAX as i128 {
@@ -241,6 +244,8 @@ mod tests {
         assert!(parse_go_duration_signed("").is_err());
         assert!(parse_go_duration_signed("10").is_err());
         assert!(parse_go_duration_signed("1x").is_err());
+        // Overflowing components are errors, not wrapped values.
+        assert!(parse_go_duration_signed("170141183460469231731687303715884105727h").is_err());
         assert_eq!(format_go_duration_ns(90_000_000_000), "1m30s");
         assert_eq!(format_go_duration_ns(3_600_000_000_000), "1h0m0s");
         assert_eq!(format_go_duration_ns(500_000_000), "500ms");

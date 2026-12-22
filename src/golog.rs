@@ -1,3 +1,4 @@
+use crate::locks::LockExt;
 use crate::timeutil;
 use std::io::Write;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -118,10 +119,9 @@ impl Logger {
             }
         }
         line.push_str("}\n");
-        if let Ok(mut w) = self.out.lock() {
-            let _ = w.write_all(line.as_bytes());
-            let _ = w.flush();
-        }
+        let mut w = self.out.lock_recover();
+        let _ = w.write_all(line.as_bytes());
+        let _ = w.flush();
     }
 
     pub fn info(&self, msg: &str, fields: &[(&str, LogVal)]) {

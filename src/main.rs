@@ -3,6 +3,7 @@ mod auth;
 mod config;
 mod golog;
 mod jwks;
+mod locks;
 mod metrics;
 mod netclient;
 mod proxy;
@@ -218,7 +219,6 @@ async fn run(cli: Cli) -> Result<(), String> {
         ListenerKind::Proxy,
         proxy_listener,
         app.clone(),
-        cfg.clone(),
         shutdown_rx.clone(),
         err_tx.clone(),
     )));
@@ -226,7 +226,6 @@ async fn run(cli: Cli) -> Result<(), String> {
         ListenerKind::Metrics,
         metrics_listener,
         app.clone(),
-        cfg.clone(),
         shutdown_rx.clone(),
         err_tx.clone(),
     )));
@@ -235,7 +234,6 @@ async fn run(cli: Cli) -> Result<(), String> {
             ListenerKind::Admin,
             l,
             app.clone(),
-            cfg.clone(),
             shutdown_rx.clone(),
             err_tx.clone(),
         )));
@@ -276,14 +274,18 @@ async fn run(cli: Cli) -> Result<(), String> {
     }
 
     app.begin_drain();
-    let drain_delay = cfg.server.drain_delay.to_duration();
+    // Drain timing is reloadable: read it from the active state now.
+    let (drain_delay, drain_delay_label) = {
+        let st = app.state();
+        (
+            st.config.server.drain_delay.to_duration(),
+            st.config.server.drain_delay.go_string(),
+        )
+    };
     if !drain_delay.is_zero() && shutdown_err.is_none() {
         logger.info(
             "waiting for readiness drain",
-            &[(
-                "drain_delay",
-                LogVal::from(cfg.server.drain_delay.go_string()),
-            )],
+            &[("drain_delay", LogVal::from(drain_delay_label))],
         );
         tokio::select! {
             _ = tokio::time::sleep(drain_delay) => {}
@@ -296,10 +298,13 @@ async fn run(cli: Cli) -> Result<(), String> {
     }
     let _ = bg_tx.send(true);
 
-    let shutdown_timeout = if cfg.server.shutdown_timeout.nanos() <= 0 {
-        Duration::from_secs(10)
-    } else {
-        cfg.server.shutdown_timeout.to_duration()
+    let shutdown_timeout = {
+        let st = app.state();
+        if st.config.server.shutdown_timeout.nanos() <= 0 {
+            Duration::from_secs(10)
+        } else {
+            st.config.server.shutdown_timeout.to_duration()
+        }
     };
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(shutdown_timeout, async {
@@ -455,16 +460,10 @@ async fn serve_listener(
     kind: ListenerKind,
     listener: tokio::net::TcpListener,
     app: Arc<App>,
-    cfg: Config,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     err_tx: tokio::sync::mpsc::Sender<String>,
 ) {
     let mut connections = tokio::task::JoinSet::new();
-    let shutdown_timeout = if cfg.server.shutdown_timeout.nanos() <= 0 {
-        Duration::from_secs(10)
-    } else {
-        cfg.server.shutdown_timeout.to_duration()
-    };
     loop {
         tokio::select! {
             biased;
@@ -485,49 +484,75 @@ async fn serve_listener(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((socket, peer)) => {
+                        // Go's net package enables TCP_NODELAY by default;
+                        // without it small proxied writes can stall on
+                        // Nagle/delayed-ACK.
+                        let _ = socket.set_nodelay(true);
+                        // Listener-level settings are re-read per connection
+                        // so hot reloads apply to new connections.
+                        let state = app.state();
+                        let http2_enabled = state.config.server.http2_enabled;
+                        let max_buf = max_buf_size(&state.config);
+                        let header_timeout = header_read_timeout(&state.config);
+                        drop(state);
                         let app_c = app.clone();
-                        let cfg_c = cfg.clone();
-                        let http2_enabled = cfg.server.http2_enabled;
-                        let max_buf = max_buf_size(&cfg);
-                        let header_timeout = header_read_timeout(&cfg);
                         connections.spawn(async move {
                             let app_svc = app_c.clone();
                             let service = service_fn(move |req: Request<Incoming>| {
                                 let app_s = app_svc.clone();
-                                let cfg_s = cfg_c.clone();
                                 async move {
                                     Ok::<Response<BoxBody>, std::convert::Infallible>(
-                                        handle_request(kind, req, peer, app_s, cfg_s).await,
+                                        handle_request(kind, req, peer, app_s).await,
                                     )
                                 }
                             });
                             let io = TokioIo::new(socket);
-                            let conn_result = if kind == ListenerKind::Proxy && http2_enabled {
-                                let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-                                builder.http1()
+                            let err: Option<String> = if kind == ListenerKind::Proxy
+                                && http2_enabled
+                            {
+                                let mut builder = hyper_util::server::conn::auto::Builder::new(
+                                    TokioExecutor::new(),
+                                );
+                                builder
+                                    .http1()
                                     .keep_alive(true)
                                     .timer(TokioTimer::default())
                                     .max_buf_size(max_buf)
                                     .header_read_timeout(header_timeout)
-                                    .max_headers(1000)
+                                    .max_headers(1000);
+                                builder
                                     .http2()
                                     .timer(TokioTimer::default())
-                                    .max_concurrent_streams(100)
+                                    .max_concurrent_streams(100);
+                                builder
                                     .serve_connection_with_upgrades(io, service)
                                     .await
+                                    .err()
+                                    .map(|e| e.to_string())
                             } else {
-                                let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-                                builder.http1()
+                                // h2c prior knowledge is gated by
+                                // server.http2_enabled on the proxy listener
+                                // (the metrics/admin listeners stay
+                                // HTTP/1.1), but hyper-util's upgradeable
+                                // auto connection always sniffs the h2
+                                // preface, so use hyper's http1 builder
+                                // directly here.
+                                let mut builder = hyper::server::conn::http1::Builder::new();
+                                builder
                                     .keep_alive(true)
                                     .timer(TokioTimer::default())
                                     .max_buf_size(max_buf)
                                     .header_read_timeout(header_timeout)
-                                    .max_headers(1000)
-                                    .serve_connection_with_upgrades(io, service)
+                                    .max_headers(1000);
+                                builder
+                                    .serve_connection(io, service)
+                                    .with_upgrades()
                                     .await
+                                    .err()
+                                    .map(|e| e.to_string())
                             };
-                            if let Err(e) = conn_result {
-                                app_c.warn_connection_error(kind.name(), &e.to_string());
+                            if let Some(e) = err {
+                                app_c.warn_connection_error(kind.name(), &e);
                             }
                         });
                     }
@@ -539,6 +564,17 @@ async fn serve_listener(
             }
         }
     }
+    // Stop accepting new connections before draining; holding the listener
+    // open would let the kernel queue connections that are never served.
+    drop(listener);
+    let shutdown_timeout = {
+        let st = app.state();
+        if st.config.server.shutdown_timeout.nanos() <= 0 {
+            Duration::from_secs(10)
+        } else {
+            st.config.server.shutdown_timeout.to_duration()
+        }
+    };
     // Gracefully drain existing connections under the shutdown timeout.
     let drain = async { while connections.join_next().await.is_some() {} };
     if tokio::time::timeout(shutdown_timeout, drain).await.is_err() {
@@ -568,7 +604,6 @@ async fn handle_request(
     req: Request<Incoming>,
     peer: SocketAddr,
     app: Arc<App>,
-    cfg: Config,
 ) -> Response<BoxBody> {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
@@ -586,8 +621,8 @@ async fn handle_request(
                 .handle(
                     req,
                     Some(peer),
-                    cfg.server.read_timeout,
-                    cfg.server.write_timeout,
+                    state.config.server.read_timeout,
+                    state.config.server.write_timeout,
                 )
                 .await;
             if let Some((client_on, upstream_on)) = outcome.upgrade {

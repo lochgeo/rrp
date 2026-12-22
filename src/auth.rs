@@ -4,7 +4,6 @@ use crate::metrics::Metrics;
 use crate::timeutil::now_unix_nanos;
 use crate::verified_cache::{VerifiedCacheKey, VerifiedTokenCache};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use serde_json::value::RawValue;
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha384};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -101,13 +100,20 @@ fn numeric_date_ns(v: f64) -> Option<i128> {
         return None;
     }
     let sec = v.floor();
+    // Reject magnitudes whose nanosecond value cannot be represented before
+    // casting (float-to-int casts saturate, and the multiply below would
+    // then overflow: a debug panic or a wrapped value in release).
+    const MAX_SECS: f64 = (i128::MAX / 4) as f64 / 1e9;
+    if sec.abs() > MAX_SECS {
+        return None;
+    }
     let mut sec_i = sec as i128;
     let mut nsec = ((v - sec) * 1e9).round() as i64;
     if nsec >= 1_000_000_000 {
         sec_i += 1;
         nsec -= 1_000_000_000;
     }
-    Some(sec_i * 1_000_000_000 + nsec as i128)
+    sec_i.checked_mul(1_000_000_000)?.checked_add(nsec as i128)
 }
 
 struct TypedClaims {
@@ -122,14 +128,13 @@ struct TypedClaims {
     scope_raw: Option<Value>,
 }
 
-fn typed_claims(payload: &[u8]) -> Result<TypedClaims, AuthError> {
+fn typed_claims(value: &Value) -> Result<TypedClaims, AuthError> {
     let invalid = || {
         auth_error(
             REASON_INVALID_CLAIMS,
             "token payload is not valid JSON claims",
         )
     };
-    let value: Value = serde_json::from_slice(payload).map_err(|_| invalid())?;
     if value.is_null() {
         // Go unmarshals JSON null into a zero struct without error; the
         // issuer check then fails as wrong_issuer.
@@ -261,40 +266,23 @@ fn parse_scopes(raw: Option<&Value>) -> Result<Vec<String>, AuthError> {
     }
 }
 
-fn claim_value_to_string(raw: &RawValue) -> Option<String> {
-    let text = raw.get().trim();
-    if text.is_empty() {
-        return None;
-    }
-    match text.as_bytes()[0] {
-        b'"' => serde_json::from_str::<String>(text).ok(),
-        b'[' => {
-            let items: Vec<Box<RawValue>> = serde_json::from_str(text).ok()?;
+fn claim_value_to_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(items) => {
             let mut parts: Vec<String> = Vec::with_capacity(items.len());
-            for item in &items {
+            for item in items {
                 parts.push(claim_value_to_string(item)?);
             }
             Some(parts.join(" "))
         }
-        b't' => {
-            if text == "true" {
-                Some("true".to_string())
-            } else {
-                None
-            }
-        }
-        b'f' => {
-            if text == "false" {
-                Some("false".to_string())
-            } else {
-                None
-            }
-        }
-        b'-' | b'0'..=b'9' => Some(text.to_string()),
-        _ => None,
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Null | Value::Object(_) => None,
     }
 }
 
+#[cfg(test)]
 pub fn parse_and_validate_claims(
     payload: &[u8],
     expected_issuer: &str,
@@ -304,7 +292,33 @@ pub fn parse_and_validate_claims(
     now_ns: i128,
     extra_claims: &BTreeMap<String, String>,
 ) -> Result<Identity, AuthError> {
-    let raw = typed_claims(payload)?;
+    let value: Value = serde_json::from_slice(payload).map_err(|_| {
+        auth_error(
+            REASON_INVALID_CLAIMS,
+            "token payload is not valid JSON claims",
+        )
+    })?;
+    parse_and_validate_claims_value(
+        &value,
+        expected_issuer,
+        allowed_audiences,
+        skew,
+        max_lifetime,
+        now_ns,
+        extra_claims,
+    )
+}
+
+pub fn parse_and_validate_claims_value(
+    value: &Value,
+    expected_issuer: &str,
+    allowed_audiences: &HashSet<String>,
+    skew: GDuration,
+    max_lifetime: GDuration,
+    now_ns: i128,
+    extra_claims: &BTreeMap<String, String>,
+) -> Result<Identity, AuthError> {
+    let raw = typed_claims(value)?;
     if raw.issuer != expected_issuer {
         return Err(auth_error(
             REASON_WRONG_ISSUER,
@@ -426,21 +440,20 @@ pub fn parse_and_validate_claims(
     };
 
     if !extra_claims.is_empty() {
-        let all: BTreeMap<String, Box<RawValue>> =
-            serde_json::from_slice(payload).map_err(|_| {
-                auth_error(
-                    REASON_INVALID_CLAIMS,
-                    "token payload is not valid JSON claims",
-                )
-            })?;
+        let all = value.as_object().ok_or_else(|| {
+            auth_error(
+                REASON_INVALID_CLAIMS,
+                "token payload is not valid JSON claims",
+            )
+        })?;
         for (header, claim) in extra_claims {
-            let Some(raw_value) = all.get(claim) else {
+            let Some(claim_value) = all.get(claim) else {
                 continue;
             };
-            if raw_value.get().trim() == "null" {
+            if claim_value.is_null() {
                 continue;
             }
-            let Some(value) = claim_value_to_string(raw_value) else {
+            let Some(value) = claim_value_to_string(claim_value) else {
                 return Err(auth_error(
                     REASON_INVALID_CLAIMS,
                     "token extra claim is invalid",
@@ -827,8 +840,25 @@ impl Verifier {
                 ));
             }
         };
-        let unverified_issuer = extract_issuer(&payload_bytes);
-        let Some(unverified_issuer) = unverified_issuer.filter(|s| !s.is_empty()) else {
+        // Parse the payload once: the unverified issuer selects the policy,
+        // and the same parsed value is reused for claims validation.
+        let payload_value: Value = match serde_json::from_slice(&payload_bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                return Err(self.failure(
+                    "",
+                    &alg,
+                    REASON_INVALID_TOKEN,
+                    "token payload has no issuer",
+                ));
+            }
+        };
+        let Some(unverified_issuer) = payload_value
+            .get("iss")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
             return Err(self.failure(
                 "",
                 &alg,
@@ -956,8 +986,8 @@ impl Verifier {
         }
 
         let now_ns = now_unix_nanos();
-        let mut identity = match parse_and_validate_claims(
-            &payload_bytes,
+        let mut identity = match parse_and_validate_claims_value(
+            &payload_value,
             &policy.issuer,
             &policy.audiences,
             self.skew,
@@ -1013,14 +1043,6 @@ fn best_effort_alg(bytes: &[u8]) -> String {
         }
     }
     String::new()
-}
-
-fn extract_issuer(payload: &[u8]) -> Option<String> {
-    let v: Value = serde_json::from_slice(payload).ok()?;
-    match v.get("iss") {
-        Some(Value::String(s)) => Some(s.clone()),
-        _ => None,
-    }
 }
 
 /// Fingerprint of the verification policy, mirroring gorp's layout:
@@ -1172,6 +1194,14 @@ mod tests {
         p["sub"] = json!(123);
         assert_eq!(reason(&run(&p, 30, 0, &[]).unwrap_err()), "invalid_claims");
 
+        // Absurd numeric dates must be rejected, not overflow.
+        let mut p = valid_payload();
+        p["exp"] = json!(1e300);
+        assert_eq!(reason(&run(&p, 30, 0, &[]).unwrap_err()), "invalid_claims");
+        let mut p = valid_payload();
+        p["nbf"] = json!(-1e300);
+        assert_eq!(reason(&run(&p, 30, 0, &[]).unwrap_err()), "invalid_claims");
+
         let mut p = valid_payload();
         p["sub"] = json!("a\u{1}b");
         assert_eq!(reason(&run(&p, 30, 0, &[]).unwrap_err()), "invalid_claims");
@@ -1258,11 +1288,9 @@ mod tests {
 
     #[tokio::test]
     async fn interop_vectors_from_jose_fixture() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../gorp/internal/auth/testdata/interop/vectors.json");
-        let Ok(bytes) = std::fs::read(&path) else {
-            return; // sibling gorp checkout not present
-        };
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/interop/vectors.json");
+        let bytes = std::fs::read(&path).expect("read vendored interop vectors");
         let fx: Value = serde_json::from_slice(&bytes).expect("parse fixture");
         let issuer = fx["issuer"].as_str().unwrap().to_string();
         let audience = fx["audience"].as_str().unwrap().to_string();

@@ -4,6 +4,7 @@ use crate::auth::{
 };
 use crate::config::{canonical_header_key, Config, GDuration, RouteConfig};
 use crate::golog::{LogVal, Logger};
+use crate::locks::LockExt;
 use crate::metrics::{Metrics, RouteMetrics};
 use crate::netclient::{box_body, empty_body, BoxBody, BoxError, HttpsClient};
 use crate::timeutil::now_unix_nanos;
@@ -178,17 +179,17 @@ impl IpRateLimiter {
     }
 
     pub fn reconfigure(&self, rate: f64, burst: f64) {
-        *self.config.lock().unwrap() = (rate, burst);
+        *self.config.lock_recover() = (rate, burst);
     }
 
     pub fn allow(&self, ip: IpAddr) -> bool {
-        let (rate, burst) = *self.config.lock().unwrap();
+        let (rate, burst) = *self.config.lock_recover();
         if rate <= 0.0 {
             return true;
         }
         let shard_idx = shard_index(&ip, self.shards.len());
         let now_ns = now_unix_nanos();
-        let mut shard = self.shards[shard_idx].lock().unwrap();
+        let mut shard = self.shards[shard_idx].lock_recover();
         if shard.last_sweep_ns == 0 {
             shard.last_sweep_ns = now_ns;
         } else if now_ns - shard.last_sweep_ns >= RATE_LIMITER_SWEEP_NS {
@@ -291,7 +292,7 @@ impl ErrorLogLimiter {
     }
     pub fn allow(&self) -> (bool, u64) {
         let now = now_unix_nanos();
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock_recover();
         if st.0 == 0 || now - st.0 >= ERROR_LOG_WINDOW_NS {
             let suppressed = st.1;
             st.1 = 0;
@@ -317,7 +318,7 @@ impl TransportCache {
         }
     }
     fn get_or_create(&self, key: &str, make: impl FnOnce() -> HttpsClient) -> HttpsClient {
-        let mut m = self.map.lock().unwrap();
+        let mut m = self.map.lock_recover();
         if let Some(c) = m.get(key) {
             return c.clone();
         }
@@ -326,10 +327,10 @@ impl TransportCache {
         c
     }
     pub fn snapshot(&self) -> HashSet<String> {
-        self.map.lock().unwrap().keys().cloned().collect()
+        self.map.lock_recover().keys().cloned().collect()
     }
     pub fn retain(&self, want: &HashSet<String>) {
-        let mut m = self.map.lock().unwrap();
+        let mut m = self.map.lock_recover();
         m.retain(|k, _| want.contains(k));
     }
 }
@@ -426,7 +427,6 @@ pub struct RouteHealth {
 }
 
 #[derive(Debug)]
-#[allow(dead_code)]
 pub enum UpstreamFailure {
     Timeout,
     BodyTooLarge,
@@ -569,7 +569,7 @@ struct Finalizer {
 
 impl Finalizer {
     fn add_guard<F: FnOnce() + Send + 'static>(&self, guard: F) {
-        self.guards.lock().unwrap().push(Box::new(guard));
+        self.guards.lock_recover().push(Box::new(guard));
     }
 
     fn fire(&self) {
@@ -607,7 +607,7 @@ impl Finalizer {
 impl Drop for Finalizer {
     fn drop(&mut self) {
         self.fire();
-        let guards = std::mem::take(&mut *self.guards.lock().unwrap());
+        let guards = std::mem::take(&mut *self.guards.lock_recover());
         for guard in guards {
             guard();
         }
@@ -629,7 +629,6 @@ pub struct Handler {
     request_id_header: String,
     identity: IdentityNames,
     reserved_normalized: HashSet<String>,
-    #[allow(dead_code)]
     extra_header_names: HashSet<String>,
     response_strip: Vec<String>,
     response_set: Vec<(String, String)>,
@@ -1047,10 +1046,7 @@ impl http_body::Body for SyncStreamBody {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        let mut guard = match self.stream.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = self.stream.lock_recover();
         guard.as_mut().poll_next(cx)
     }
 
@@ -1141,7 +1137,8 @@ where
                         }
                         return Some((Ok(Frame::trailers(trailers)), st));
                     }
-                    return Some((Ok(Frame::data(Bytes::new())), st));
+                    // Unknown frame type: nothing to forward, keep polling.
+                    continue;
                 }
             }
         }
@@ -1280,9 +1277,15 @@ impl Handler {
         };
         let (emit, suppressed) = route.error_log_limiter.allow();
         if emit {
+            let detail = match failure {
+                UpstreamFailure::Timeout => "timeout".to_string(),
+                UpstreamFailure::BodyTooLarge => "body_too_large".to_string(),
+                UpstreamFailure::AllDown => "all_upstreams_down".to_string(),
+                UpstreamFailure::Other(msg) => msg.clone(),
+            };
             let mut fields: Vec<(&str, LogVal)> = vec![
                 ("route", LogVal::from(route.path.clone())),
-                ("error", LogVal::from(format!("{failure:?}"))),
+                ("error", LogVal::from(detail)),
             ];
             if suppressed > 0 {
                 fields.push(("suppressed", LogVal::from(suppressed)));
@@ -1333,7 +1336,6 @@ impl Handler {
                        extra: &[(HeaderName, HeaderValue)],
                        finalizer: &Arc<Finalizer>|
          -> Response<BoxBody> {
-            set_finalizer_status(finalizer, status.as_u16());
             self.error_response(status, body, extra, finalizer)
         };
 
@@ -1425,7 +1427,7 @@ impl Handler {
                 metrics.global_inflight_dec();
             });
         }
-        if !route.acquire_inflight(self) {
+        if !route.acquire_inflight() {
             route.metrics.inc_rejected(REASON_OVERLOADED);
             return HandleOutcome::plain(respond(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1546,10 +1548,8 @@ impl Handler {
                     .map(|s| s.to_string())
             });
         let method = req.method().clone();
-        let version = req.version();
         let req_uri_path = req.uri().path().to_string();
         let req_uri_query = req.uri().query().unwrap_or("").to_string();
-        let req_uri_full = req.uri().to_string();
 
         let mut headers = req.headers().clone();
         self.strip_trusted_headers(&mut headers);
@@ -1692,7 +1692,7 @@ impl Handler {
                     }
                 }
                 let body: BoxBody = if use_body {
-                    body_slot.lock().unwrap().take().unwrap_or_else(empty_body)
+                    body_slot.lock_recover().take().unwrap_or_else(empty_body)
                 } else {
                     empty_body()
                 };
@@ -1748,7 +1748,6 @@ impl Handler {
                 .unwrap();
             let mut response = response;
             *response.headers_mut() = resp_headers;
-            let _ = version;
             return HandleOutcome {
                 response,
                 upgrade: Some((client_on_upgrade, upstream_on_upgrade.unwrap())),
@@ -1781,7 +1780,6 @@ impl Handler {
         for (k, v) in resp_headers.iter() {
             builder = builder.header(k.clone(), v.clone());
         }
-        let _ = req_uri_full;
         match builder.body(body) {
             Ok(r) => HandleOutcome::plain(r),
             Err(_) => HandleOutcome::plain(self.upstream_error_response(
@@ -1804,7 +1802,7 @@ impl Handler {
 }
 
 impl CompiledRoute {
-    fn acquire_inflight(&self, _handler: &Handler) -> bool {
+    fn acquire_inflight(&self) -> bool {
         let n = self.inflight.fetch_add(1, Ordering::Relaxed) + 1;
         if self.max_in_flight > 0 && n > self.max_in_flight {
             self.inflight.fetch_add(-1, Ordering::Relaxed);
@@ -1946,7 +1944,6 @@ where
             has_body,
             request_deadline,
             exceeded,
-            true,
         )
         .await;
         transport.release_probe();
@@ -1964,7 +1961,6 @@ where
             has_body,
             request_deadline,
             exceeded,
-            false,
         )
         .await
         {
@@ -1983,7 +1979,6 @@ async fn attempt_once<F>(
     has_body: bool,
     request_deadline: Option<tokio::time::Instant>,
     exceeded: &Arc<AtomicBool>,
-    _probe: bool,
 ) -> Result<(Response<Incoming>, Option<hyper::upgrade::OnUpgrade>), UpstreamFailure>
 where
     F: Fn(&UpstreamTarget, bool) -> Result<Request<BoxBody>, String>,
@@ -1991,9 +1986,11 @@ where
     let target = transport.pick_target(now_unix_nanos());
     let use_body = has_body;
     let req = make_request(&target, use_body).map_err(UpstreamFailure::Other)?;
+    let now = tokio::time::Instant::now();
+    let deadline_expired = request_deadline.is_some_and(|d| d <= now);
     let mut timeout_dur = transport.upstream_timeout;
     if let Some(deadline) = request_deadline {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let remaining = deadline.saturating_duration_since(now);
         if remaining < timeout_dur {
             timeout_dur = remaining;
         }
@@ -2005,17 +2002,22 @@ where
         .observe_upstream(start.elapsed().as_secs_f64());
     match result {
         Err(_elapsed) => {
-            target.mark_down(now_unix_nanos(), transport.cooldown_ns);
+            // A tripped body limit or an already-expired request deadline is
+            // the client's fault, not the upstream's: don't eject a healthy
+            // target from rotation for it.
             if exceeded.load(Ordering::Relaxed) {
                 return Err(UpstreamFailure::BodyTooLarge);
+            }
+            if !deadline_expired {
+                target.mark_down(now_unix_nanos(), transport.cooldown_ns);
             }
             Err(UpstreamFailure::Timeout)
         }
         Ok(Err(e)) => {
-            target.mark_down(now_unix_nanos(), transport.cooldown_ns);
             if exceeded.load(Ordering::Relaxed) {
                 return Err(UpstreamFailure::BodyTooLarge);
             }
+            target.mark_down(now_unix_nanos(), transport.cooldown_ns);
             if error_is_timeout(&e) {
                 Err(UpstreamFailure::Timeout)
             } else {

@@ -4,7 +4,7 @@
 
 ## Before applying
 
-1. Replace the placeholder image `ghcr.io/lochgeo/rrp:0.1.0` with your built/published rrp image (build from the repo-root `Dockerfile`: `docker build -t ghcr.io/<owner>/rrp:0.1.0 .`). The pod runs as non-root UID/GID `65532` with a read-only root filesystem; keep `/tmp` empty or add an `emptyDir` if needed. The `preStop` hook uses `/bin/sh` for a 5s delay; the shipped distroless image has no shell, so either remove the hook and rely on `server.drain_delay` plus readiness, add a shell-capable base for the hook, or use a tiny helper binary.
+1. Replace the placeholder image `ghcr.io/lochgeo/rrp:0.1.0` with your built/published rrp image (build from the repo-root `Dockerfile`: `docker build -t ghcr.io/<owner>/rrp:0.1.0 .`). The pod runs as non-root UID/GID `65532` with a read-only root filesystem; keep `/tmp` empty or add an `emptyDir` if needed. There is no `preStop` hook: the shipped distroless image has no shell, so endpoint propagation is covered by `server.drain_delay` (5s in the example) plus readiness.
 2. Replace the example issuer, JWKS URL, upstreams, and header allowlist in the ConfigMap with real values.
 3. Apply:
 
@@ -24,7 +24,7 @@ kubectl apply -f rrp.yaml
 - [x] `automountServiceAccountToken: false` (rrp needs no Kubernetes API access)
 - [x] Admin listener on `127.0.0.1:9091` only; pprof disabled by default
 - [x] Startup/readiness/liveness probes wired to the correct health endpoints
-- [x] `preStop` + `drain_delay` + `terminationGracePeriodSeconds` aligned for zero-downtime termination
+- [x] `drain_delay` + `terminationGracePeriodSeconds` aligned for zero-downtime termination (no shell-dependent `preStop`)
 - [x] Pod anti-affinity, topology spread, and PodDisruptionBudget (`minAvailable: 1`)
 - [ ] Restrict ingress/egress with the NetworkPolicy example: see [`networkpolicy.yaml.example`](networkpolicy.yaml.example) (proxy port 8080 from the ingress namespace, metrics port 9090 from the monitoring namespace, DNS egress, upstream egress, and HTTPS egress for issuer JWKS; tighten HTTPS CIDRs or use an FQDN-aware egress gateway in production)
 
@@ -33,7 +33,7 @@ The NetworkPolicy example is a separate `.example` file so `kubectl apply -f rrp
 ## Lifecycle behavior
 
 - **Startup probe:** `GET /health/ready` returns 200 only after every configured issuer's JWKS has been fetched. While JWKS is unavailable it returns 503 with `{"status":"not_ready","reason":"jwks_unavailable"}`.
-- **Readiness / drain:** on `SIGTERM` (or Ctrl+C) rrp flips readiness to 503 (`reason: draining`), waits `server.drain_delay` (2s in the example), then gracefully shuts down within `server.shutdown_timeout`. The example adds a 5s `preStop` sleep so Kubernetes removes the pod from Service endpoints before the process exits, and sets `terminationGracePeriodSeconds: 30`.
+- **Readiness / drain:** on `SIGTERM` (or Ctrl+C) rrp flips readiness to 503 (`reason: draining`), waits `server.drain_delay` (5s in the example), then gracefully shuts down within `server.shutdown_timeout`. `terminationGracePeriodSeconds: 30` covers the drain plus shutdown; no shell-dependent `preStop` hook is needed.
 - **Hot reload:** changes to the ConfigMap-projected `rrp.yaml` are detected by rrp's file watcher (about 2s polling) and swapped atomically without restarting pods. Listener addresses and `admin.pprof_enabled` cannot change on reload. If a reload fails, the previous configuration stays active and the error is exposed via `gorp_config_reloads_total{result="error"}` and `/admin/status`. Note that kubelet's ConfigMap volume update delay applies before rrp sees the file change; restart pods if you need an immediate rollout.
 - **Admin endpoints:** `127.0.0.1:9091` is loopback-only inside the pod. Use `kubectl port-forward deploy/rrp 9091:9091` to reach `/admin/status`, `/admin/jwks`, and (if `admin.pprof_enabled: true`) `/debug/pprof/`.
 - **Metrics:** Prometheus annotations scrape port 9090 `/metrics`; the Service also exposes a `metrics` port for in-cluster scraping.

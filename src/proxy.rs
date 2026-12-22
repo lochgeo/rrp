@@ -1024,12 +1024,17 @@ struct TapState {
 /// owning task; the lock is held solely for the duration of one poll.
 pub struct SyncStreamBody {
     stream: Mutex<FrameStream>,
+    // Exact length captured from the wrapped body before tapping (the tap
+    // never alters data bytes), so hyper can frame known-length bodies
+    // with Content-Length instead of chunked encoding.
+    exact_len: Option<u64>,
 }
 
 impl SyncStreamBody {
-    fn new(stream: FrameStream) -> Self {
+    fn new(stream: FrameStream, exact_len: Option<u64>) -> Self {
         SyncStreamBody {
             stream: Mutex::new(stream),
+            exact_len,
         }
     }
 }
@@ -1052,6 +1057,13 @@ impl http_body::Body for SyncStreamBody {
     fn is_end_stream(&self) -> bool {
         false
     }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        match self.exact_len {
+            Some(len) => http_body::SizeHint::with_exact(len),
+            None => http_body::SizeHint::default(),
+        }
+    }
 }
 
 fn tap_body<B>(body: B, spec: TapSpec) -> SyncStreamBody
@@ -1059,6 +1071,7 @@ where
     B: http_body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
+    let exact_len = body.size_hint().exact();
     let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Frame<Bytes>, BoxError>> + Send>> =
         Box::pin(BodyStream::new(body).map(|r| r.map_err(|e| -> BoxError { e.into() })));
     let state = TapState {
@@ -1133,7 +1146,7 @@ where
             }
         }
     });
-    SyncStreamBody::new(Box::pin(tapped))
+    SyncStreamBody::new(Box::pin(tapped), exact_len)
 }
 
 fn error_is_timeout(err: &(dyn std::error::Error + 'static)) -> bool {
@@ -1194,10 +1207,20 @@ impl Handler {
         finalizer: &Arc<Finalizer>,
     ) -> Response<BoxBody> {
         set_finalizer_status(finalizer, status.as_u16());
-        let mut builder = Response::builder()
-            .status(status)
-            .header(http::header::CONTENT_TYPE, "application/json");
+        // Gorp's status recorder applies response strip/set headers and the
+        // request ID to every final response (its condition is numeric
+        // `status >= 200`, which includes 4xx/5xx error responses).
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
         for (k, v) in extra_headers {
+            headers.insert(k.clone(), v.clone());
+        }
+        self.apply_response_headers(&mut headers, &finalizer.request_id);
+        let mut builder = Response::builder().status(status);
+        for (k, v) in headers.iter() {
             builder = builder.header(k.clone(), v.clone());
         }
         builder.body(self.finalize_body(body, finalizer)).unwrap()
@@ -1508,17 +1531,13 @@ impl Handler {
             None
         };
 
-        let has_body = {
-            let te = req.headers().contains_key(http::header::TRANSFER_ENCODING);
-            let cl_nonzero = req
-                .headers()
-                .get(http::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<i64>().ok())
-                .map(|n| n > 0)
-                .unwrap_or(false);
-            te || cl_nonzero
-        };
+        // Body presence comes from hyper's framing (decoded length), not
+        // from CL/TE headers: HTTP/2 DATA frames without a content-length
+        // have neither header, and header sniffing would drop such bodies
+        // and wrongly treat the request as retryable. Exact(0) is the only
+        // known-empty case; unknown length (chunked / h2 without CL) is
+        // treated as a body, matching Go's Body != NoBody rule.
+        let has_body = body_present(<Incoming as http_body::Body>::size_hint(req.body()).exact());
         let original_host: Option<String> =
             req.uri().authority().map(|a| a.to_string()).or_else(|| {
                 req.headers()
@@ -1856,6 +1875,12 @@ fn remove_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
+/// Whether an incoming body framed with decoded length `exact` counts as
+/// present: only a known zero length is bodyless.
+fn body_present(exact: Option<u64>) -> bool {
+    exact != Some(0)
+}
+
 fn can_retry(method: &Method, has_body: bool) -> bool {
     matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE") && !has_body
 }
@@ -2110,6 +2135,13 @@ mod tests {
         assert_eq!(first_path_segment("/api/v1"), "api");
         assert_eq!(first_path_segment("/api"), "api");
         assert_eq!(first_path_segment(""), "");
+    }
+
+    #[test]
+    fn body_presence_from_size_hint() {
+        assert!(!body_present(Some(0)));
+        assert!(body_present(Some(12)));
+        assert!(body_present(None));
     }
 
     #[test]

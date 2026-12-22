@@ -318,6 +318,28 @@ async fn fetch_with_parse(
     timeout: Duration,
     min_rsa_bits: i64,
 ) -> Result<FetchOutcome, String> {
+    // One overall deadline for the whole fetch — redirects and body read
+    // included — mirroring gorp's context-with-timeout fetch. The inner
+    // per-request timeouts remain as sub-budgets for each hop.
+    match tokio::time::timeout(
+        timeout,
+        fetch_with_parse_inner(client, jwks_url, etag, last_modified, timeout, min_rsa_bits),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(format!("fetch jwks: timeout after {timeout:?}")),
+    }
+}
+
+async fn fetch_with_parse_inner(
+    client: &HttpsClient,
+    jwks_url: &str,
+    etag: &str,
+    last_modified: &str,
+    timeout: Duration,
+    min_rsa_bits: i64,
+) -> Result<FetchOutcome, String> {
     let original = url::Url::parse(jwks_url).map_err(|e| format!("fetch jwks: {e}"))?;
     let mut current = original.clone();
     for request_number in 1usize.. {
@@ -1031,6 +1053,37 @@ mod tests {
         let doc = r#"{"keys":[{"kty":"AKP","kid":"m1","alg":"ML-DSA-65","pub":"AA"}]}"#;
         let err = parse_jwks(doc.as_bytes(), 2048).expect_err("short AKP pub");
         assert!(err.contains("incorrect length"), "err={err}");
+    }
+
+    #[tokio::test]
+    async fn fetch_times_out_on_slow_body() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1048576\r\n\r\n{}",
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        let client = crate::netclient::build_client(1);
+        let url = format!("http://{addr}/.well-known/jwks.json");
+        let start = std::time::Instant::now();
+        let result =
+            fetch_with_parse(&client, &url, "", "", Duration::from_millis(300), 2048).await;
+        match result {
+            Err(e) => assert!(e.contains("timeout"), "err={e}"),
+            Ok(_) => panic!("slow JWKS body must time out"),
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "fetch must be bounded by the overall timeout, took {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

@@ -467,8 +467,20 @@ async fn serve_listener(
     };
     loop {
         tokio::select! {
+            biased;
             _ = shutdown_rx.changed() => {
                 break;
+            }
+            // Reap completed connection tasks continuously: without this,
+            // JoinSet retains every finished task's result for the life of
+            // the listener, and panicked tasks would be silently dropped.
+            joined = connections.join_next(), if !connections.is_empty() => {
+                if let Some(Err(e)) = joined {
+                    app.warn_connection_error(
+                        kind.name(),
+                        &format!("connection task failed: {e}"),
+                    );
+                }
             }
             accepted = listener.accept() => {
                 match accepted {

@@ -1,7 +1,8 @@
 use crate::auth::Verifier;
 use crate::config::{load_with_files, signature, Config, WatchedFile};
-use crate::golog::{Level, LogVal, Logger};
+use crate::golog::{LogVal, Logger};
 use crate::jwks::{IssuerSpec, IssuerStatus, JWKSManager};
+use crate::locks::{LockExt, RwLockExt};
 use crate::metrics::Metrics;
 use crate::netclient::HttpsClient;
 use crate::proxy::{Handler, IpRateLimiter, TransportCache};
@@ -119,17 +120,16 @@ impl App {
             .await?;
         let loaded_at = state.loaded_at_ns;
         let generation = state.generation;
-        *app.state.write().unwrap() = Some(state);
+        *app.state.write_recover() = Some(state);
         let sig = if !cfg.load_signature.is_empty() {
             cfg.load_signature.clone()
         } else {
             app.config_signature()
         };
-        *app.watch_sig.lock().unwrap() = sig;
+        *app.watch_sig.lock_recover() = sig;
         metrics.set_config_generation(generation as f64);
         app.last_reload_at_ns
             .store(loaded_at.min(i64::MAX as i128) as i64, Ordering::Relaxed);
-        let _ = Level::Info;
         Ok(app)
     }
 
@@ -194,6 +194,7 @@ impl App {
         let cache_stats = verifier.verified_cache_stats();
         self.metrics
             .set_verified_cache_size(cache_stats.entries, cache_stats.bytes);
+        self.metrics.set_verified_cache_enabled(cache_stats.enabled);
         let pre_build = self.transports.snapshot();
         let proxy = match Handler::new(
             &cfg,
@@ -245,8 +246,7 @@ impl App {
 
     pub fn state(&self) -> Arc<State> {
         self.state
-            .read()
-            .unwrap()
+            .read_recover()
             .clone()
             .expect("app state initialized")
     }
@@ -292,7 +292,7 @@ impl App {
         let _guard = self.reload_mu.lock().await;
         let (sig, err) = self.reload_locked().await;
         if !sig.is_empty() {
-            *self.watch_sig.lock().unwrap() = sig;
+            *self.watch_sig.lock_recover() = sig;
         }
         match err {
             Some(e) => Err(e),
@@ -321,7 +321,7 @@ impl App {
             if cfg.server.rate_limit_per_second <= 0.0 {
                 None
             } else {
-                match self.rate_limiter.lock().unwrap().clone() {
+                match self.rate_limiter.lock_recover().clone() {
                     Some(existing) => Some(existing),
                     None => Some(Arc::new(IpRateLimiter::new(
                         cfg.server.rate_limit_per_second,
@@ -342,7 +342,7 @@ impl App {
         };
         // Commit limiter changes only after a successful build.
         {
-            let mut slot = self.rate_limiter.lock().unwrap();
+            let mut slot = self.rate_limiter.lock_recover();
             if next.config.server.rate_limit_per_second > 0.0 {
                 match slot.clone() {
                     None => *slot = limiter_candidate,
@@ -356,7 +356,7 @@ impl App {
             }
         }
         let generation = next.generation;
-        *self.state.write().unwrap() = Some(next.clone());
+        *self.state.write_recover() = Some(next.clone());
         let _ = old.cancel_tx.send(true);
         let want: HashSet<String> = next
             .config
@@ -371,7 +371,7 @@ impl App {
             now_unix_nanos().min(i64::MAX as i128) as i64,
             Ordering::Relaxed,
         );
-        *self.last_reload_err.lock().unwrap() = String::new();
+        *self.last_reload_err.lock_recover() = String::new();
         (signature(&files), None)
     }
 
@@ -381,7 +381,7 @@ impl App {
             now_unix_nanos().min(i64::MAX as i128) as i64,
             Ordering::Relaxed,
         );
-        *self.last_reload_err.lock().unwrap() = err.to_string();
+        *self.last_reload_err.lock_recover() = err.to_string();
     }
 
     pub async fn reload_and_log(&self, source: &str) {
@@ -421,7 +421,7 @@ impl App {
                 _ = ticker.tick() => {
                     let sig = self.config_signature();
                     {
-                        let last = self.watch_sig.lock().unwrap().clone();
+                        let last = self.watch_sig.lock_recover().clone();
                         if last == sig {
                             continue;
                         }
@@ -516,7 +516,7 @@ impl App {
                 json!(format_rfc3339(last_reload_at as i128)),
             );
         }
-        let last_err = self.last_reload_err.lock().unwrap().clone();
+        let last_err = self.last_reload_err.lock_recover().clone();
         if !last_err.is_empty() {
             obj.insert("last_reload_error".into(), json!(last_err));
         }

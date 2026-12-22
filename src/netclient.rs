@@ -30,11 +30,17 @@ pub type HttpsClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, BoxBo
 
 #[allow(deprecated)]
 pub fn build_client(pool_max_idle_per_host: usize) -> HttpsClient {
+    // Go's net package enables TCP_NODELAY by default; hyper-util's
+    // HttpConnector defaults it off, which can add Nagle/delayed-ACK latency
+    // to proxied requests.
+    let mut http = HttpConnector::new();
+    http.set_nodelay(true);
+    http.enforce_http(false);
     let https = hyper_rustls::HttpsConnectorBuilder::new()
         .with_webpki_roots()
         .https_or_http()
         .enable_http1()
-        .build();
+        .wrap_connector(http);
     Client::builder(TokioExecutor::new())
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(pool_max_idle_per_host)

@@ -1,0 +1,11 @@
+# Keep the build context minimal and platform-clean: copying a host
+# target/ dir into a Linux builder can poison incremental artifacts and
+# makes every build upload hundreds of MB.
+target
+.git
+.github
+site
+docs
+deployments
+testdata
+*.md

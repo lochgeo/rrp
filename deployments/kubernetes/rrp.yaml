@@ -13,7 +13,7 @@ data:
       max_url_length: 8192
       max_in_flight: 0
       request_id_header: "X-Request-Id"
-      drain_delay: 2s
+      drain_delay: 5s
       shutdown_timeout: 10s
       read_header_timeout: 10s
       idle_timeout: 120s
@@ -150,10 +150,6 @@ spec:
               port: http
             periodSeconds: 10
             failureThreshold: 3
-          lifecycle:
-            preStop:
-              exec:
-                command: ["/bin/sh", "-c", "sleep 5"]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -10,7 +10,7 @@ The reference manifest defines:
 - **Deployment** `rrp` with `replicas: 2`, rolling update `maxUnavailable: 0`, `maxSurge: 1`
 - **Resources**: requests `cpu: 100m`, `memory: 1Gi`; limits `cpu: 400m`, `memory: 4Gi`
 - **Probes**: startup and readiness on `/health/ready` (port `http`), liveness on `/health/live`
-- **Lifecycle**: `preStop` 5-second sleep, `terminationGracePeriodSeconds: 30`, app `drain_delay: 2s`, `shutdown_timeout: 10s`
+- **Lifecycle**: `terminationGracePeriodSeconds: 30`, app `drain_delay: 5s`, `shutdown_timeout: 10s` (no `preStop` hook: the distroless image has no shell)
 - **Admin listener** on `127.0.0.1:9091` inside the pod (not exposed via Service)
 - **Hardening**: non-root UID/GID 65532, read-only root filesystem, no privilege escalation, dropped capabilities
 - **Spread**: topology spread constraint and preferred pod anti-affinity on hostname
@@ -55,7 +55,7 @@ A worked example lives in [`deployments/kubernetes/sidecar.yaml.example`](https:
 2. **Point the route at loopback:** set the upstream to `http://127.0.0.1:<app-port>`. rrp and the app share a network namespace, so no Service DNS is involved.
 3. **Expose only rrp's port:** your Service (and Ingress, if any) must target rrp's `8080`, never the app port. Direct access to the app port bypasses token verification entirely — this is the security boundary of the pattern. The app should trust `X-Gorp-*` identity headers only because they can arrive solely via rrp on loopback (rrp strips client-supplied `X-Gorp-*` headers).
 4. **Probes:** the pod is Ready only when *every* container is Ready, so the Service naturally waits for both rrp's JWKS-backed readiness and the app's own probes. Keep rrp's startup/readiness probes on `/health/ready` (port `http`) and the app's probes on its own port.
-5. **Lifecycle:** the shipped distroless image has no shell, so the standalone example's `preStop` sleep does not work in the sidecar — remove the hook and cover endpoint propagation with `server.drain_delay` (the sidecar example uses 5s). `terminationGracePeriodSeconds` is pod-wide and must cover both containers' shutdown budgets.
+5. **Lifecycle:** the shipped distroless image has no shell, so avoid `preStop` exec hooks and cover endpoint propagation with `server.drain_delay` (the sidecar example uses 5s). `terminationGracePeriodSeconds` is pod-wide and must cover both containers' shutdown budgets.
 6. **Resources:** rrp's CPU counts against the pod, not a separate Deployment. Reserve rrp's budget inside the pod (example: `100m` request / `400m` limit) sized from [Performance and sizing](performance.md); a tight rrp CPU limit throttles the gateway path for the whole pod.
 7. **Metrics/admin:** Prometheus scrapes the pod's `:9090/metrics` (rrp sidecar port) as usual; the admin listener stays on pod loopback `127.0.0.1:9091` and is reachable with `kubectl port-forward`.
 
@@ -64,7 +64,7 @@ Limits of the pattern: NetworkPolicies are pod-scoped, so you cannot allow other
 ## Before you apply
 
 1. **Image:** build and publish the image as in [Building the image](#building-the-image) and replace `ghcr.io/lochgeo/rrp:0.1.0` with your image. The binary needs only the config files at `/etc/rrp`; the root filesystem can stay read-only.
-2. **preStop and shell:** the standalone example uses `["/bin/sh", "-c", "sleep 5"]`, which requires a shell-capable image. The shipped distroless image has no shell: either remove the hook and increase `server.drain_delay` to cover endpoint propagation (for example 5–10s), keep a shell-capable base for the hook, or use a small sleep helper binary.
+2. **No shell in the image:** the shipped image is distroless, so do not add `preStop` exec hooks that need a shell; endpoint propagation is covered by `server.drain_delay` (the reference manifest uses 5s). If you need a `preStop` hook anyway, use a shell-capable image or a small sleep helper binary.
 3. **Configuration:** replace the example issuer/JWKS URL, upstreams, and allowlist. Validate in CI:
 
 ```sh
@@ -85,27 +85,25 @@ Do not point liveness at `/health/ready`: a temporary IdP outage would restart p
 
 ## Termination flow
 
-This is the sequence when Kubernetes deletes a pod (rollout, scale-down, node drain). Timing assumes the reference manifest plus `drain_delay: 2s` and `shutdown_timeout: 10s`.
+This is the sequence when Kubernetes deletes a pod (rollout, scale-down, node drain). Timing assumes the reference manifest plus `drain_delay: 5s` and `shutdown_timeout: 10s`.
 
 ```text
 T+0s    Pod termination starts. Kubernetes stops adding the pod to new Service endpoints
-        (async) and runs the preStop hook.
-T+0s    preStop: /bin/sh -c 'sleep 5'
-        (kube-proxy / load balancers propagate endpoint removal during this window)
-T+5s    SIGTERM delivered to rrp.
-T+5s    rrp BeginDrain: /health/ready -> 503 {"status":"not_ready","reason":"draining"}
-T+5s    rrp waits server.drain_delay (2s); still serves in-flight/new requests that arrive early.
-T+7s    Graceful Shutdown begins: listeners stop accepting new connections; in-flight requests
+        (async) and sends SIGTERM to rrp.
+T+0s    rrp BeginDrain: /health/ready -> 503 {"status":"not_ready","reason":"draining"}
+T+0s    rrp waits server.drain_delay (5s); still serves in-flight/new requests that arrive early
+        (kube-proxy / load balancers propagate endpoint removal during this window).
+T+5s    Graceful shutdown begins: listeners stop accepting new connections; in-flight requests
         may finish up to shutdown_timeout (10s).
-T+~10s  Process exits 0; container stops.
+T+~9s   Process exits 0; container stops.
 T+30s   terminationGracePeriodSeconds safety limit (SIGKILL if still running).
 ```
 
 Requirements for zero downtime:
 
 ```text
-terminationGracePeriodSeconds >= preStop + drain_delay + shutdown_timeout + margin
-30s >= 5s + 2s + 10s + 13s margin
+terminationGracePeriodSeconds >= drain_delay + shutdown_timeout + margin
+30s >= 5s + 10s + 15s margin
 ```
 
 If you have long-lived streaming requests, either keep them shorter than `shutdown_timeout` or increase `shutdown_timeout` and `terminationGracePeriodSeconds` together.
@@ -198,7 +196,7 @@ With readiness probes and drain handling, new pods become Ready only after JWKS 
 
 Checklist before production rollout:
 
-- [ ] Image runs as non-root with read-only root filesystem; preStop works with your image
+- [ ] Image runs as non-root with read-only root filesystem; any `preStop` hook matches your image (the distroless image has no shell)
 - [ ] Config and allowlists validated with `--check-config` in CI
 - [ ] Real issuer/JWKS URL and upstreams configured; egress/DNS allowed from pods
 - [ ] Startup/readiness/liveness probes configured as above

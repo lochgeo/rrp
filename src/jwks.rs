@@ -1,5 +1,6 @@
 use crate::auth::{validate_key_for_alg, AuthError};
 use crate::config::GDuration;
+use crate::locks::LockExt;
 use crate::metrics::Metrics;
 use crate::netclient::{collect_body_limited, full_body, HttpsClient};
 use crate::timeutil::now_unix_nanos;
@@ -593,7 +594,7 @@ impl IssuerJWKS {
     }
 
     pub fn ready(&self) -> bool {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock_recover();
         inner.usable(self.max_key_age_ns, now_unix_nanos())
     }
 
@@ -633,7 +634,7 @@ impl IssuerJWKS {
     async fn refresh_locked(&self) -> Result<(), String> {
         let attempt_ns = now_unix_nanos();
         let (etag, last_mod) = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock_recover();
             inner.last_attempt_ns = attempt_ns;
             (inner.etag.clone(), inner.last_mod.clone())
         };
@@ -650,7 +651,7 @@ impl IssuerJWKS {
         match outcome {
             Err(err) => {
                 {
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.inner.lock_recover();
                     self.record_error(&mut inner, now_ns, err.clone());
                 }
                 self.metrics.observe_jwks(&self.issuer, false, 0);
@@ -662,7 +663,7 @@ impl IssuerJWKS {
                 cache_max_age_ns,
             }) => {
                 let (loaded, key_count) = {
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.inner.lock_recover();
                     if !inner.loaded {
                         let err = "jwks returned 304 without a cached document".to_string();
                         self.record_error(&mut inner, now_ns, err.clone());
@@ -695,7 +696,7 @@ impl IssuerJWKS {
                     Err(e) => {
                         let err = format!("jwks for {}: {}", self.issuer, e);
                         {
-                            let mut inner = self.inner.lock().unwrap();
+                            let mut inner = self.inner.lock_recover();
                             self.record_error(&mut inner, now_ns, err.clone());
                         }
                         self.metrics.observe_jwks(&self.issuer, false, 0);
@@ -704,7 +705,7 @@ impl IssuerJWKS {
                 };
                 let key_count = keys.len() as i64;
                 {
-                    let mut inner = self.inner.lock().unwrap();
+                    let mut inner = self.inner.lock_recover();
                     inner.keys = keys;
                     inner.loaded = true;
                     inner.fetched_at_ns = now_ns;
@@ -725,7 +726,7 @@ impl IssuerJWKS {
 
     pub async fn maybe_refresh(&self) -> Result<(), String> {
         {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock_recover();
             if let Some(next) = inner.next_refresh_ns {
                 if now_unix_nanos() < next {
                     return Ok(());
@@ -734,7 +735,7 @@ impl IssuerJWKS {
         }
         let _guard = self.refresh_mu.lock().await;
         {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock_recover();
             if let Some(next) = inner.next_refresh_ns {
                 if now_unix_nanos() < next {
                     return Ok(());
@@ -748,7 +749,7 @@ impl IssuerJWKS {
         let Ok(_guard) = self.refresh_mu.try_lock() else {
             return Err(());
         };
-        let last_attempt = self.inner.lock().unwrap().last_attempt_ns;
+        let last_attempt = self.inner.lock_recover().last_attempt_ns;
         if last_attempt != 0 && now_unix_nanos() - last_attempt < self.cooldown_ns {
             return Ok(());
         }
@@ -759,7 +760,7 @@ impl IssuerJWKS {
     pub async fn lookup(&self, kid: &str) -> Result<Arc<PreparedKey>, ()> {
         let now_ns = now_unix_nanos();
         {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock_recover();
             if inner.loaded
                 && self.max_key_age_ns > 0
                 && now_ns - inner.last_success_ns > self.max_key_age_ns
@@ -772,7 +773,7 @@ impl IssuerJWKS {
         }
         let _ = self.refresh_on_unknown_kid().await;
         let now_ns = now_unix_nanos();
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock_recover();
         if inner.loaded
             && self.max_key_age_ns > 0
             && now_ns - inner.last_success_ns > self.max_key_age_ns
@@ -783,14 +784,14 @@ impl IssuerJWKS {
     }
 
     pub fn prepared_keys(&self) -> Vec<Arc<PreparedKey>> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock_recover();
         let mut keys: Vec<Arc<PreparedKey>> = inner.keys.values().cloned().collect();
         keys.sort_by(|a, b| a.kid.cmp(&b.kid));
         keys
     }
 
     pub fn status(&self) -> IssuerStatus {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock_recover();
         let now_ns = now_unix_nanos();
         let mut kids: Vec<String> = inner.keys.keys().cloned().collect();
         kids.sort();
@@ -827,7 +828,7 @@ impl IssuerJWKS {
 
     pub fn observe_metrics(&self) {
         let (loaded, last_success_ns) = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.inner.lock_recover();
             (inner.loaded, inner.last_success_ns)
         };
         if !loaded || last_success_ns == 0 {
@@ -842,8 +843,6 @@ impl IssuerJWKS {
 pub struct JWKSManager {
     caches: Vec<Arc<IssuerJWKS>>,
     by_issuer: HashMap<String, Arc<IssuerJWKS>>,
-    #[allow(dead_code)]
-    metrics: Arc<Metrics>,
 }
 
 impl JWKSManager {
@@ -865,11 +864,7 @@ impl JWKSManager {
             by_issuer.insert(spec.issuer.clone(), cache.clone());
             caches.push(cache);
         }
-        Arc::new(JWKSManager {
-            caches,
-            by_issuer,
-            metrics,
-        })
+        Arc::new(JWKSManager { caches, by_issuer })
     }
 
     pub async fn start(&self) -> HashMap<String, String> {
@@ -977,7 +972,7 @@ pub(crate) fn manager_for_test(
         metrics.clone(),
     ));
     {
-        let mut inner = cache.inner.lock().unwrap();
+        let mut inner = cache.inner.lock_recover();
         inner.keys = keys;
         inner.loaded = true;
         let now = crate::timeutil::now_unix_nanos();
@@ -991,7 +986,6 @@ pub(crate) fn manager_for_test(
     Arc::new(JWKSManager {
         caches: vec![cache],
         by_issuer,
-        metrics,
     })
 }
 
@@ -1011,12 +1005,10 @@ mod tests {
     }
 
     #[test]
-    fn lab_jwks_parses_when_present() {
+    fn lab_jwks_parses() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../gorp-lab/keys/public/jwks.json");
-        let Ok(bytes) = std::fs::read(&path) else {
-            return; // sibling lab not checked out; e2e covers this path
-        };
+            .join("testdata/jwks/lab-public-jwks.json");
+        let bytes = std::fs::read(&path).expect("read vendored lab JWKS");
         let parsed = parse_jwks(&bytes, 2048).expect("parse lab JWKS");
         assert_eq!(parsed.len(), 9);
         let prepared = prepare_keys(parsed).expect("prepare lab JWKS");

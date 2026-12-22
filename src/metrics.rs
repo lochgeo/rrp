@@ -1,5 +1,6 @@
+use crate::locks::LockExt;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const DEF_BUCKETS: [f64; 11] = [
@@ -60,7 +61,7 @@ type CounterMap<K> = Mutex<HashMap<K, Arc<AtomicU64>>>;
 
 fn counter_inc<K: Eq + std::hash::Hash + Clone>(map: &CounterMap<K>, key: K) {
     let cell = {
-        let mut m = map.lock().unwrap();
+        let mut m = map.lock_recover();
         m.entry(key)
             .or_insert_with(|| Arc::new(AtomicU64::new(0)))
             .clone()
@@ -72,7 +73,7 @@ fn counter_get_or_create<K: Eq + std::hash::Hash + Clone>(
     map: &CounterMap<K>,
     key: K,
 ) -> Arc<AtomicU64> {
-    let mut m = map.lock().unwrap();
+    let mut m = map.lock_recover();
     m.entry(key)
         .or_insert_with(|| Arc::new(AtomicU64::new(0)))
         .clone()
@@ -102,6 +103,7 @@ pub struct Metrics {
     verified_cache_evictions: CounterMap<String>,
     verified_cache_entries: AtomicU64,
     verified_cache_bytes: AtomicU64,
+    verified_cache_enabled: AtomicBool,
 }
 
 impl Metrics {
@@ -129,6 +131,7 @@ impl Metrics {
             verified_cache_evictions: Mutex::new(HashMap::new()),
             verified_cache_entries: AtomicU64::new(0),
             verified_cache_bytes: AtomicU64::new(0),
+            verified_cache_enabled: AtomicBool::new(false),
         })
     }
 
@@ -141,7 +144,7 @@ impl Metrics {
             request_duration: self.histogram_get(&self.request_duration, route),
             response_bytes: counter_get_or_create(&self.response_bytes, route.to_string()),
             inflight: {
-                let mut m = self.inflight.lock().unwrap();
+                let mut m = self.inflight.lock_recover();
                 m.entry(route.to_string())
                     .or_insert_with(|| Arc::new(AtomicI64::new(0)))
                     .clone()
@@ -156,7 +159,7 @@ impl Metrics {
         map: &Mutex<HashMap<String, Arc<HistogramData>>>,
         key: &str,
     ) -> Arc<HistogramData> {
-        let mut m = map.lock().unwrap();
+        let mut m = map.lock_recover();
         m.entry(key.to_string())
             .or_insert_with(|| Arc::new(HistogramData::new()))
             .clone()
@@ -237,6 +240,10 @@ impl Metrics {
         atomic_f64_set(&self.verified_cache_entries, entries as f64);
         atomic_f64_set(&self.verified_cache_bytes, bytes as f64);
     }
+    pub fn set_verified_cache_enabled(&self, enabled: bool) {
+        self.verified_cache_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
 
     pub fn render(&self) -> String {
         let mut out = String::with_capacity(4096);
@@ -287,7 +294,7 @@ impl Metrics {
             "Current in-flight proxy requests per route.",
         );
         {
-            let m = self.inflight.lock().unwrap();
+            let m = self.inflight.lock_recover();
             let mut rows: Vec<_> = m.iter().collect();
             rows.sort_by(|a, b| a.0.cmp(b.0));
             for (route, v) in rows {
@@ -460,57 +467,59 @@ impl Metrics {
             &[("version", &self.version)],
             1.0,
         );
-        push_help(&mut out, "gorp_verified_token_cache_hits_total", "counter", "Total verified-token cache hits by issuer (only when token.verified_cache is enabled).");
-        for (issuer, v) in sorted_counter(&self.verified_cache_hits) {
+        if self.verified_cache_enabled.load(Ordering::Relaxed) {
+            push_help(&mut out, "gorp_verified_token_cache_hits_total", "counter", "Total verified-token cache hits by issuer (only when token.verified_cache is enabled).");
+            for (issuer, v) in sorted_counter(&self.verified_cache_hits) {
+                push_sample(
+                    &mut out,
+                    "gorp_verified_token_cache_hits_total",
+                    &[("issuer", &issuer)],
+                    v as f64,
+                );
+            }
+            push_help(&mut out, "gorp_verified_token_cache_misses_total", "counter", "Total verified-token cache misses by issuer (only when token.verified_cache is enabled).");
+            for (issuer, v) in sorted_counter(&self.verified_cache_misses) {
+                push_sample(
+                    &mut out,
+                    "gorp_verified_token_cache_misses_total",
+                    &[("issuer", &issuer)],
+                    v as f64,
+                );
+            }
+            push_help(&mut out, "gorp_verified_token_cache_evictions_total", "counter", "Total verified-token cache evictions by issuer (only when token.verified_cache is enabled).");
+            for (issuer, v) in sorted_counter(&self.verified_cache_evictions) {
+                push_sample(
+                    &mut out,
+                    "gorp_verified_token_cache_evictions_total",
+                    &[("issuer", &issuer)],
+                    v as f64,
+                );
+            }
+            push_help(
+                &mut out,
+                "gorp_verified_token_cache_entries",
+                "gauge",
+                "Current number of entries in the verified-token cache.",
+            );
             push_sample(
                 &mut out,
-                "gorp_verified_token_cache_hits_total",
-                &[("issuer", &issuer)],
-                v as f64,
+                "gorp_verified_token_cache_entries",
+                &[],
+                atomic_f64_get(&self.verified_cache_entries),
             );
-        }
-        push_help(&mut out, "gorp_verified_token_cache_misses_total", "counter", "Total verified-token cache misses by issuer (only when token.verified_cache is enabled).");
-        for (issuer, v) in sorted_counter(&self.verified_cache_misses) {
+            push_help(
+                &mut out,
+                "gorp_verified_token_cache_bytes",
+                "gauge",
+                "Current estimated bytes held by the verified-token cache.",
+            );
             push_sample(
                 &mut out,
-                "gorp_verified_token_cache_misses_total",
-                &[("issuer", &issuer)],
-                v as f64,
+                "gorp_verified_token_cache_bytes",
+                &[],
+                atomic_f64_get(&self.verified_cache_bytes),
             );
         }
-        push_help(&mut out, "gorp_verified_token_cache_evictions_total", "counter", "Total verified-token cache evictions by issuer (only when token.verified_cache is enabled).");
-        for (issuer, v) in sorted_counter(&self.verified_cache_evictions) {
-            push_sample(
-                &mut out,
-                "gorp_verified_token_cache_evictions_total",
-                &[("issuer", &issuer)],
-                v as f64,
-            );
-        }
-        push_help(
-            &mut out,
-            "gorp_verified_token_cache_entries",
-            "gauge",
-            "Current number of entries in the verified-token cache.",
-        );
-        push_sample(
-            &mut out,
-            "gorp_verified_token_cache_entries",
-            &[],
-            atomic_f64_get(&self.verified_cache_entries),
-        );
-        push_help(
-            &mut out,
-            "gorp_verified_token_cache_bytes",
-            "gauge",
-            "Current estimated bytes held by the verified-token cache.",
-        );
-        push_sample(
-            &mut out,
-            "gorp_verified_token_cache_bytes",
-            &[],
-            atomic_f64_get(&self.verified_cache_bytes),
-        );
         out
     }
 }
@@ -589,7 +598,7 @@ pub fn alg_label(alg: &str) -> String {
 }
 
 fn sorted_counter<K: Clone + Ord + Eq + std::hash::Hash>(map: &CounterMap<K>) -> Vec<(K, u64)> {
-    let m = map.lock().unwrap();
+    let m = map.lock_recover();
     let mut rows: Vec<(K, u64)> = m
         .iter()
         .map(|(k, v)| (k.clone(), v.load(Ordering::Relaxed)))
@@ -599,7 +608,7 @@ fn sorted_counter<K: Clone + Ord + Eq + std::hash::Hash>(map: &CounterMap<K>) ->
 }
 
 fn sorted_gauge(map: &CounterMap<String>) -> Vec<(String, f64)> {
-    let m = map.lock().unwrap();
+    let m = map.lock_recover();
     let mut rows: Vec<(String, f64)> = m
         .iter()
         .map(|(k, v)| (k.clone(), atomic_f64_get(v)))
@@ -613,7 +622,7 @@ fn render_histograms(
     name: &str,
     out: &mut String,
 ) {
-    let m = map.lock().unwrap();
+    let m = map.lock_recover();
     let mut rows: Vec<_> = m.iter().collect();
     rows.sort_by(|a, b| a.0.cmp(b.0));
     for (route, h) in rows {
@@ -714,5 +723,16 @@ mod tests {
         ));
         assert!(text
             .contains("gorp_http_request_duration_seconds_bucket{route=\"/api\",le=\"0.01\"} 1"));
+    }
+
+    #[test]
+    fn verified_cache_series_only_when_enabled() {
+        let m = Metrics::new("dev");
+        assert!(!m.render().contains("gorp_verified_token_cache_"));
+        m.set_verified_cache_enabled(true);
+        m.set_verified_cache_size(2, 1024);
+        let text = m.render();
+        assert!(text.contains("gorp_verified_token_cache_entries 2"));
+        assert!(text.contains("gorp_verified_token_cache_bytes 1024"));
     }
 }

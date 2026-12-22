@@ -1,5 +1,6 @@
 use crate::auth::Identity;
 use crate::config::GDuration;
+use crate::locks::LockExt;
 use crate::metrics::Metrics;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -171,7 +172,7 @@ impl VerifiedTokenCache {
     }
 
     pub fn get(&self, key: &VerifiedCacheKey, now_ns: i128) -> Option<Identity> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_recover();
         let idx = match inner.map.get(key) {
             Some(&i) => i,
             None => {
@@ -204,7 +205,7 @@ impl VerifiedTokenCache {
         if size > self.max_bytes {
             return;
         }
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_recover();
         if let Some(&idx) = inner.map.get(&key) {
             let old_size = inner.nodes[idx].as_ref().unwrap().size;
             inner.bytes -= old_size;
@@ -243,13 +244,13 @@ impl VerifiedTokenCache {
     }
 
     pub fn record_miss(&self, issuer: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock_recover();
         inner.misses += 1;
         self.metrics.inc_verified_cache_miss(issuer);
     }
 
     pub fn stats(&self) -> VerifiedCacheStats {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock_recover();
         VerifiedCacheStats {
             enabled: true,
             entries: inner.map.len() as i64,
